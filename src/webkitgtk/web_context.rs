@@ -4,12 +4,17 @@
 
 //! Unix platform extensions for [`WebContext`](super::WebContext).
 
-use crate::{Error, RequestAsyncResponder};
-use gtk::glib::{self, MainContext, object::ObjectExt};
-use http::{HeaderName, HeaderValue, Request, Response as HttpResponse, header::CONTENT_TYPE};
+use crate::{Error, RequestAsyncResponder, ResponseBody};
+use gtk::glib::{
+  self, MainContext,
+  object::{Cast, ObjectExt},
+};
+use http::{
+  HeaderName, HeaderValue, Request, Response as HttpResponse,
+  header::{CONTENT_LENGTH, CONTENT_TYPE},
+};
 use soup::{MessageHeaders, MessageHeadersType};
 use std::{
-  borrow::Cow,
   cell::RefCell,
   env::current_dir,
   path::{Path, PathBuf},
@@ -214,24 +219,37 @@ impl WebContextExt for super::WebContext {
         };
 
         let request_ = MainThreadRequest(request.clone());
-        let responder: Box<dyn FnOnce(HttpResponse<Cow<'static, [u8]>>)> =
+        let responder: Box<dyn FnOnce(HttpResponse<ResponseBody>)> =
           Box::new(move |http_response| {
             MainContext::default().invoke(move || {
-              let buffer = http_response.body();
-              let input = gtk::gio::MemoryInputStream::from_bytes(&gtk::glib::Bytes::from(buffer));
-              let content_type = http_response
-                .headers()
-                .get(CONTENT_TYPE)
-                .and_then(|h| h.to_str().ok());
+              let (parts, body) = http_response.into_parts();
+              let (input, len): (gtk::gio::InputStream, i64) = match body {
+                ResponseBody::Bytes(buffer) => {
+                  let len = buffer.len() as i64;
+                  let bytes = gtk::glib::Bytes::from(&buffer);
+                  (gtk::gio::MemoryInputStream::from_bytes(&bytes).upcast(), len)
+                }
+                ResponseBody::Reader(reader) => {
+                  let len = parts
+                    .headers
+                    .get(CONTENT_LENGTH)
+                    .and_then(|h| h.to_str().ok()?.parse::<i64>().ok())
+                    .unwrap_or(-1);
+                  // Not pollable, so WebKit's reads run `read` on a GIO worker thread instead of
+                  // blocking the main loop.
+                  (gtk::gio::ReadInputStream::new(reader).upcast(), len)
+                }
+              };
+              let content_type = parts.headers.get(CONTENT_TYPE).and_then(|h| h.to_str().ok());
 
-              let response = URISchemeResponse::new(&input, buffer.len() as i64);
-              response.set_status(http_response.status().as_u16() as u32, None);
+              let response = URISchemeResponse::new(&input, len);
+              response.set_status(parts.status.as_u16() as u32, None);
               if let Some(content_type) = content_type {
                 response.set_content_type(content_type);
               }
 
               let headers = MessageHeaders::new(MessageHeadersType::Response);
-              for (name, value) in http_response.headers().into_iter() {
+              for (name, value) in parts.headers.iter() {
                 headers.append(name.as_str(), value.to_str().unwrap_or(""));
               }
               response.set_http_headers(headers);

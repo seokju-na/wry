@@ -293,7 +293,7 @@ impl InnerWebView {
             },
           );
 
-          (custom_protocol_handler)(webview_id, request, RequestAsyncResponder { responder });
+          (custom_protocol_handler)(webview_id, request, RequestAsyncResponder::buffered(responder));
           // 3x the timeout while we monitor https://github.com/tauri-apps/wry/issues/1551
           // TODO: Remove timeout
           rx.recv_timeout(MAIN_PIPE_TIMEOUT * 3)

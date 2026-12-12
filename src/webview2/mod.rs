@@ -1150,9 +1150,7 @@ impl InnerWebView {
           custom_protocol_handler(
             &webview_id,
             request,
-            RequestAsyncResponder {
-              responder: async_responder,
-            },
+            RequestAsyncResponder::buffered(async_responder),
           );
         }
 
