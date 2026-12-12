@@ -434,11 +434,32 @@ impl Default for Rect {
   }
 }
 
+/// The body of a custom protocol response.
+pub(crate) enum ResponseBody {
+  Bytes(Cow<'static, [u8]>),
+  Reader(Box<dyn std::io::Read + Send>),
+}
+
+impl ResponseBody {
+  /// Reads a [`Self::Reader`] body to the end.
+  #[cfg(any(target_os = "windows", target_os = "android"))]
+  pub(crate) fn into_bytes(self) -> std::io::Result<Cow<'static, [u8]>> {
+    match self {
+      Self::Bytes(bytes) => Ok(bytes),
+      Self::Reader(mut reader) => {
+        let mut data = Vec::new();
+        reader.read_to_end(&mut data)?;
+        Ok(Cow::Owned(data))
+      }
+    }
+  }
+}
+
 /// Resolves a custom protocol [`Request`] asynchronously.
 ///
 /// See [`WebViewBuilder::with_asynchronous_custom_protocol`] for more information.
 pub struct RequestAsyncResponder {
-  pub(crate) responder: Box<dyn FnOnce(Response<Cow<'static, [u8]>>)>,
+  pub(crate) responder: Box<dyn FnOnce(Response<ResponseBody>)>,
 }
 
 // SAFETY: even though the webview bindings do not indicate the responder is Send,
@@ -447,10 +468,76 @@ pub struct RequestAsyncResponder {
 unsafe impl Send for RequestAsyncResponder {}
 
 impl RequestAsyncResponder {
+  /// A responder for a platform that sends the body of a response as a whole: a body given to
+  /// [`Self::respond_with_reader`] is read into memory first, and a failed read is answered with
+  /// `500 Internal Server Error`.
+  #[cfg(any(target_os = "windows", target_os = "android"))]
+  pub(crate) fn buffered(responder: Box<dyn FnOnce(Response<Cow<'static, [u8]>>)>) -> Self {
+    Self {
+      responder: Box::new(move |response| {
+        let (parts, body) = response.into_parts();
+        let response = match body.into_bytes() {
+          Ok(body) => Response::from_parts(parts, body),
+          Err(_e) => {
+            #[cfg(feature = "tracing")]
+            tracing::error!("Failed to read the custom protocol response body: {_e}");
+            let mut response = Response::new(Cow::Borrowed(&[][..]));
+            *response.status_mut() = http::StatusCode::INTERNAL_SERVER_ERROR;
+            response
+          }
+        };
+        responder(response)
+      }),
+    }
+  }
+
   /// Resolves the request with the given response.
   pub fn respond<T: Into<Cow<'static, [u8]>>>(self, response: Response<T>) {
     let (parts, body) = response.into_parts();
-    (self.responder)(Response::from_parts(parts, body.into()))
+    (self.responder)(Response::from_parts(
+      parts,
+      ResponseBody::Bytes(body.into()),
+    ))
+  }
+
+  /// Resolves the request with a response whose body is read from the given reader as it is sent
+  /// to the webview, so a large body (e.g. a file) is not held in memory as a whole.
+  ///
+  /// The reader is read on a background thread, until it returns `0` or an error, or the webview
+  /// stops the request. Set `Content-Length` in the response headers when the length is known.
+  ///
+  /// ## Platform-specific
+  ///
+  /// - **macOS / iOS / Linux**: A failed read fails the request after the part of the body sent
+  ///   before it.
+  /// - **Windows / Android**: The body is read into memory on the calling thread before the response
+  ///   is sent. A failed read is answered with `500 Internal Server Error`.
+  ///
+  /// # Examples
+  ///
+  /// ```no_run
+  /// use wry::{WebViewBuilder, http::Response};
+  ///
+  /// WebViewBuilder::new().with_asynchronous_custom_protocol(
+  ///   "wry".into(),
+  ///   |_webview_id, _request, responder| {
+  ///     let file = std::fs::File::open("video.mp4").unwrap();
+  ///     let len = file.metadata().unwrap().len();
+  ///     let response = Response::builder()
+  ///       .header("Content-Type", "video/mp4")
+  ///       .header("Content-Length", len)
+  ///       .body(file)
+  ///       .unwrap();
+  ///     responder.respond_with_reader(response);
+  ///   },
+  /// );
+  /// ```
+  pub fn respond_with_reader<R: std::io::Read + Send + 'static>(self, response: Response<R>) {
+    let (parts, body) = response.into_parts();
+    (self.responder)(Response::from_parts(
+      parts,
+      ResponseBody::Reader(Box::new(body)),
+    ))
   }
 }
 

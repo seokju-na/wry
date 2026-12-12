@@ -19,12 +19,12 @@ use objc2::{
   runtime::{AnyClass, AnyObject, ClassBuilder, ProtocolObject},
 };
 use objc2_foundation::{
-  NSData, NSHTTPURLResponse, NSMutableDictionary, NSObject, NSObjectProtocol, NSString, NSURL,
-  NSUUID,
+  NSData, NSError, NSHTTPURLResponse, NSMutableDictionary, NSObject, NSObjectProtocol, NSString,
+  NSURL, NSURLErrorCannotDecodeContentData, NSURLErrorDomain, NSUUID,
 };
 use objc2_web_kit::{WKURLSchemeHandler, WKURLSchemeTask};
 
-use crate::{RequestAsyncResponder, WryWebView, wkwebview::WEBVIEW_STATE};
+use crate::{RequestAsyncResponder, ResponseBody, WryWebView, wkwebview::WEBVIEW_STATE};
 
 pub fn create(name: &str) -> &AnyClass {
   unsafe {
@@ -163,159 +163,53 @@ extern "C" fn start_task(
       }
     };
 
-    fn check_webview_id_valid(webview_id: &str) -> crate::Result<()> {
-      if !WEBVIEW_STATE.read().unwrap().contains_key(webview_id) {
-        return Err(crate::Error::CustomProtocolTaskInvalid);
-      }
-      Ok(())
-    }
-
-    /// Task may not live longer than async custom protocol handler.
-    ///
-    /// There are roughly 2 ways to cause segfault:
-    /// 1. Task has stopped. pointer of the task not valid anymore.
-    /// 2. Task had stopped, but the pointer of the task has allocated to a new task.
-    ///    Outdated custom handler may call to the new task instance and cause segfault.
-    fn check_task_is_valid(
-      webview: &WryWebView,
-      task_key: usize,
-      current_uuid: Retained<NSUUID>,
-    ) -> crate::Result<()> {
-      let latest_task_uuid = webview.get_custom_task_uuid(task_key);
-      let Some(latest_uuid) = latest_task_uuid else {
-        return Err(crate::Error::CustomProtocolTaskInvalid);
-      };
-      if latest_uuid != current_uuid {
-        return Err(crate::Error::CustomProtocolTaskInvalid);
-      }
-      Ok(())
-    }
-
     // send response
     match http_request.body(sent_form_body) {
       Ok(final_request) => {
         let task = task.retain();
         let responder_webview_id = webview_id.clone();
-        let responder: Box<dyn FnOnce(HttpResponse<Cow<'static, [u8]>>)> =
+        let responder: Box<dyn FnOnce(HttpResponse<ResponseBody>)> =
           Box::new(move |sent_response| {
-            let webview_id = responder_webview_id.as_str();
-            let webview = &*task_guard.webview;
-            // Consolidate checks before calling into `did*` methods.
-            let validate = || -> crate::Result<()> {
-              check_webview_id_valid(webview_id)?;
-              check_task_is_valid(webview, task_key, task_uuid.clone())?;
-              Ok(())
+            let task = ActiveTask {
+              task,
+              webview_id: responder_webview_id,
+              task_guard,
+              url,
             };
 
             // Perform an upfront validation
-            if let Err(_e) = validate() {
+            if let Err(_e) = task.validate() {
               #[cfg(feature = "tracing")]
               tracing::warn!("Task invalid before sending response: {:?}", _e);
               return; // If invalid, return early without calling task methods.
             }
 
-            fn response(
-              // FIXME: though we give it a static lifetime, it's not guaranteed to be valid.
-              task: Retained<ProtocolObject<dyn WKURLSchemeTask>>,
-              webview: &WryWebView,
-              task_key: usize,
-              task_uuid: Retained<NSUUID>,
-              webview_id: &str,
-              url: Retained<NSURL>,
-              sent_response: HttpResponse<Cow<'_, [u8]>>,
-            ) -> crate::Result<()> {
-              // Validate
-              check_webview_id_valid(webview_id)?;
-              check_task_is_valid(webview, task_key, task_uuid.clone())?;
-
-              let content_len = sent_response.body().len();
-              // default: application/octet-stream, but should be provided by the client
-              let wanted_mime = sent_response.headers().get(CONTENT_TYPE);
-              // default to 200
-              let wanted_status_code = sent_response.status().as_u16() as i32;
-              // default to HTTP/1.1
-              let wanted_version = format!("{:#?}", sent_response.version());
-
-              let headers = NSMutableDictionary::new();
-              if let Some(mime) = wanted_mime {
-                headers.insert(
-                  &*NSString::from_str(CONTENT_TYPE.as_str()),
-                  &*NSString::from_str(mime.to_str().unwrap()),
-                );
-              }
-              headers.insert(
-                &*NSString::from_str(CONTENT_LENGTH.as_str()),
-                &*NSString::from_str(&content_len.to_string()),
-              );
-
-              // add headers
-              for (name, value) in sent_response.headers().iter() {
-                if let Ok(value) = value.to_str() {
-                  headers.insert(
-                    &*NSString::from_str(name.as_str()),
-                    &*NSString::from_str(value),
-                  );
-                }
-              }
-
-              let urlresponse = NSHTTPURLResponse::alloc();
-              let response = NSHTTPURLResponse::initWithURL_statusCode_HTTPVersion_headerFields(
-                urlresponse,
-                &url,
-                wanted_status_code.try_into().unwrap(),
-                Some(&NSString::from_str(&wanted_version)),
-                Some(&headers),
-              )
-              .unwrap();
-
-              // Re-validate before calling didReceiveResponse
-              check_webview_id_valid(webview_id)?;
-              check_task_is_valid(webview, task_key, task_uuid.clone())?;
-
-              // Use map_err to convert Option<Retained<Exception>> to crate::Error
-              objc2::exception::catch(AssertUnwindSafe(|| unsafe {
-                task.didReceiveResponse(&response);
-              }))
-              .map_err(|_e| crate::Error::CustomProtocolTaskInvalid)?;
-
-              let data = match sent_response.into_body() {
-                Cow::Owned(content) => NSData::from_vec(content),
-                Cow::Borrowed(content) => NSData::with_bytes(content),
-              };
-
-              // Check validity again
-              check_webview_id_valid(webview_id)?;
-              check_task_is_valid(webview, task_key, task_uuid.clone())?;
-
-              objc2::exception::catch(AssertUnwindSafe(|| unsafe {
-                task.didReceiveData(&data);
-              }))
-              .map_err(|_e| crate::Error::CustomProtocolTaskInvalid)?;
-
-              check_webview_id_valid(webview_id)?;
-              check_task_is_valid(webview, task_key, task_uuid)?;
-
-              objc2::exception::catch(AssertUnwindSafe(|| unsafe {
-                task.didFinish();
-              }))
-              .map_err(|_e| crate::Error::CustomProtocolTaskInvalid)?;
-
-              // The task key is removed by `TaskKeyGuard`.
-              check_webview_id_valid(webview_id)
-            }
-
             #[cfg(feature = "tracing")]
             let _span = tracing::info_span!("wry::custom_protocol::call_handler").entered();
 
-            if let Err(_e) = response(
-              task,
-              webview,
-              task_key,
-              task_uuid,
-              webview_id,
-              url,
-              sent_response,
-            ) {
+            let (parts, body) = sent_response.into_parts();
+            let result = match body {
+              ResponseBody::Bytes(body) => task.respond(&parts, Some(body.len())).and_then(|()| {
+                let data = match body {
+                  Cow::Owned(content) => NSData::from_vec(content),
+                  Cow::Borrowed(content) => NSData::with_bytes(content),
+                };
+                task.receive_data(&data)?;
+                task.finish()
+              }),
+              ResponseBody::Reader(reader) => task.respond(&parts, None).map(|()| {
+                // The body is read off the calling thread, which may be the main thread.
+                let task = SendTask(task);
+                std::thread::spawn(move || {
+                  let task = task.into_inner();
+                  if let Err(_e) = task.stream(reader) {
+                    #[cfg(feature = "tracing")]
+                    tracing::error!("Error streaming the response to the task: {:?}", _e);
+                  }
+                });
+              }),
+            };
+            if let Err(_e) = result {
               #[cfg(feature = "tracing")]
               tracing::error!("Error responding to task: {:?}", _e);
             }
@@ -338,6 +232,164 @@ extern "C" fn start_task(
       "Either WebView or WebContext instance is dropped! This handler shouldn't be called."
     );
   };
+}
+
+fn check_webview_id_valid(webview_id: &str) -> crate::Result<()> {
+  if !WEBVIEW_STATE.read().unwrap().contains_key(webview_id) {
+    return Err(crate::Error::CustomProtocolTaskInvalid);
+  }
+  Ok(())
+}
+
+/// Task may not live longer than async custom protocol handler.
+///
+/// There are roughly 2 ways to cause segfault:
+/// 1. Task has stopped. pointer of the task not valid anymore.
+/// 2. Task had stopped, but the pointer of the task has allocated to a new task.
+///    Outdated custom handler may call to the new task instance and cause segfault.
+fn check_task_is_valid(
+  webview: &WryWebView,
+  task_key: usize,
+  current_uuid: &NSUUID,
+) -> crate::Result<()> {
+  let latest_task_uuid = webview.get_custom_task_uuid(task_key);
+  let Some(latest_uuid) = latest_task_uuid else {
+    return Err(crate::Error::CustomProtocolTaskInvalid);
+  };
+  if &*latest_uuid != current_uuid {
+    return Err(crate::Error::CustomProtocolTaskInvalid);
+  }
+  Ok(())
+}
+
+/// Size of the parts a [`ResponseBody::Reader`] body is read and sent to the task in.
+const STREAM_PART_SIZE: usize = 256 * 1024;
+
+/// A task the custom protocol handler is responding to. Every call into the task is preceded by a
+/// check that the task is still the one the request started, as it may have been stopped.
+struct ActiveTask {
+  // FIXME: though we give it a static lifetime, it's not guaranteed to be valid.
+  task: Retained<ProtocolObject<dyn WKURLSchemeTask>>,
+  webview_id: String,
+  task_guard: TaskKeyGuard,
+  url: Retained<NSURL>,
+}
+
+/// Moves an [`ActiveTask`] to the thread that streams its body.
+struct SendTask(ActiveTask);
+
+// SAFETY: like `RequestAsyncResponder`, the task is only used by one thread at a time: it is moved
+// to the streaming thread after the calling thread is done with it, and `WKURLSchemeTask` may be
+// called from any thread.
+unsafe impl Send for SendTask {}
+
+impl SendTask {
+  fn into_inner(self) -> ActiveTask {
+    self.0
+  }
+}
+
+impl ActiveTask {
+  fn validate(&self) -> crate::Result<()> {
+    check_webview_id_valid(&self.webview_id)?;
+    check_task_is_valid(
+      &self.task_guard.webview,
+      self.task_guard.task_key,
+      &self.task_guard.task_uuid,
+    )
+  }
+
+  fn call(&self, f: impl FnOnce(&ProtocolObject<dyn WKURLSchemeTask>)) -> crate::Result<()> {
+    self.validate()?;
+    // Use map_err to convert Option<Retained<Exception>> to crate::Error
+    objc2::exception::catch(AssertUnwindSafe(|| f(&self.task)))
+      .map_err(|_e| crate::Error::CustomProtocolTaskInvalid)
+  }
+
+  /// Sends the status and headers of the response, with a `Content-Length` of `content_len` unless
+  /// the headers set one.
+  fn respond(
+    &self,
+    parts: &http::response::Parts,
+    content_len: Option<usize>,
+  ) -> crate::Result<()> {
+    // default: application/octet-stream, but should be provided by the client
+    let wanted_mime = parts.headers.get(CONTENT_TYPE);
+    // default to 200
+    let wanted_status_code = parts.status.as_u16() as i32;
+    // default to HTTP/1.1
+    let wanted_version = format!("{:#?}", parts.version);
+
+    let headers = NSMutableDictionary::new();
+    if let Some(mime) = wanted_mime {
+      headers.insert(
+        &*NSString::from_str(CONTENT_TYPE.as_str()),
+        &*NSString::from_str(mime.to_str().unwrap()),
+      );
+    }
+    if let Some(content_len) = content_len {
+      headers.insert(
+        &*NSString::from_str(CONTENT_LENGTH.as_str()),
+        &*NSString::from_str(&content_len.to_string()),
+      );
+    }
+
+    // add headers
+    for (name, value) in parts.headers.iter() {
+      if let Ok(value) = value.to_str() {
+        headers.insert(
+          &*NSString::from_str(name.as_str()),
+          &*NSString::from_str(value),
+        );
+      }
+    }
+
+    let urlresponse = NSHTTPURLResponse::alloc();
+    let response = NSHTTPURLResponse::initWithURL_statusCode_HTTPVersion_headerFields(
+      urlresponse,
+      &self.url,
+      wanted_status_code.try_into().unwrap(),
+      Some(&NSString::from_str(&wanted_version)),
+      Some(&headers),
+    )
+    .unwrap();
+
+    self.call(|task| unsafe { task.didReceiveResponse(&response) })
+  }
+
+  fn receive_data(&self, data: &NSData) -> crate::Result<()> {
+    self.call(|task| unsafe { task.didReceiveData(data) })
+  }
+
+  fn finish(&self) -> crate::Result<()> {
+    self.call(|task| unsafe { task.didFinish() })?;
+    // The task key is removed by `TaskKeyGuard`.
+    check_webview_id_valid(&self.webview_id)
+  }
+
+  /// Sends the body read from `reader` in parts, then finishes the task, or fails it if a read
+  /// fails. Stops reading once the task is stopped.
+  fn stream(&self, mut reader: Box<dyn std::io::Read + Send>) -> crate::Result<()> {
+    let mut buf = vec![0u8; STREAM_PART_SIZE];
+    loop {
+      match reader.read(&mut buf) {
+        Ok(0) => return self.finish(),
+        Ok(n) => self.receive_data(&NSData::with_bytes(&buf[..n]))?,
+        Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
+        Err(e) => {
+          let error = unsafe {
+            NSError::errorWithDomain_code_userInfo(
+              NSURLErrorDomain,
+              NSURLErrorCannotDecodeContentData,
+              None,
+            )
+          };
+          self.call(|task| unsafe { task.didFailWithError(&error) })?;
+          return Err(crate::Error::Io(e));
+        }
+      }
+    }
+  }
 }
 
 /// Removes the task key registered by `start_task` once the task is done with, unless the key
